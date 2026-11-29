@@ -6,15 +6,20 @@ use eframe::egui::{
 };
 use hasher::{
     Algorithm, FileInspection, HashResult, ManifestEntry, ManifestFormat, VerifyOutcome,
-    build_report, collect_files_recursively, format_manifest, hash_bytes,
-    hash_ewf_media_with_progress, hash_file_with_progress, hash_raw_media_with_progress,
-    inspect_file, is_ewf_path, is_raw_segment_path, read_hash_list, read_manifest,
+    build_report, collect_files_recursively, detect_expected_algorithm, format_manifest,
+    format_results, hash_bytes, hash_ewf_media_with_progress, hash_file_with_progress,
+    hash_raw_media_with_progress, inspect_file, is_ewf_path, is_raw_segment_path, read_hash_list,
+    read_manifest,
 };
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender},
-    time::{Duration, SystemTime},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 const ICON: &[u8] = include_bytes!("../assets/hasher-icon.png");
@@ -25,10 +30,14 @@ const RED: Color32 = Color32::from_rgb(239, 92, 92);
 const SIDEBAR_WIDTH: f32 = 190.0;
 const SELECT_COLUMN_WIDTH: f32 = 34.0;
 const RESIZE_HANDLE_WIDTH: f32 = 8.0;
-const MIN_COLUMN_RATIOS: [f32; 5] = [0.16, 0.08, 0.09, 0.10, 0.14];
+const ROW_HEIGHT: f32 = 36.0;
+const NOTICE_DURATION: Duration = Duration::from_secs(6);
+/// Files larger than this are never sniffed as manifests when dropped on Verify.
+const MANIFEST_SNIFF_LIMIT: u64 = 16 * 1024 * 1024;
+const MIN_COLUMN_RATIOS: [f32; 4] = [0.18, 0.08, 0.16, 0.16];
 
-fn default_column_ratios() -> [f32; 5] {
-    [0.34, 0.12, 0.14, 0.16, 0.24]
+fn default_column_ratios() -> [f32; 4] {
+    [0.30, 0.10, 0.38, 0.22]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,19 +59,19 @@ struct FileEntry {
     id: u64,
     path: PathBuf,
     size: u64,
-    algorithm: Algorithm,
     status: Status,
     progress: f32,
     hashes: Vec<HashResult>,
     inspection: Option<FileInspection>,
     selected: bool,
+    cancel: Arc<AtomicBool>,
 }
 
 impl FileEntry {
-    fn hash(&self) -> Option<&str> {
+    fn hash(&self, algorithm: Algorithm) -> Option<&str> {
         self.hashes
             .iter()
-            .find(|hash| hash.algorithm == self.algorithm)
+            .find(|hash| hash.algorithm == algorithm)
             .map(|hash| hash.value.as_str())
     }
 }
@@ -96,8 +105,9 @@ enum HistoryItem {
 struct Saved {
     dark: bool,
     algorithm: Algorithm,
+    // Renamed from `column_ratios` when the table went from 5 to 4 columns; old values are ignored.
     #[serde(default = "default_column_ratios")]
-    column_ratios: [f32; 5],
+    columns: [f32; 4],
 }
 
 struct App {
@@ -122,9 +132,9 @@ struct App {
     text_expected: String,
     text_verification: Option<bool>,
     history: Vec<HistoryItem>,
-    notice: Option<String>,
+    notice: Option<(String, Instant)>,
     logo: Option<egui::TextureHandle>,
-    column_ratios: [f32; 5],
+    column_ratios: [f32; 4],
 }
 
 impl App {
@@ -134,7 +144,7 @@ impl App {
             .storage
             .and_then(|storage| eframe::get_value::<Saved>(storage, eframe::APP_KEY));
         let (dark, algorithm, column_ratios) = saved
-            .map(|saved| (saved.dark, saved.algorithm, saved.column_ratios))
+            .map(|saved| (saved.dark, saved.algorithm, saved.columns))
             .unwrap_or((true, Algorithm::Sha256, default_column_ratios()));
         install_font(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, dark);
@@ -184,7 +194,7 @@ impl App {
             if path.is_dir() {
                 match collect_files_recursively(&path) {
                     Ok(mut found) => files.append(&mut found),
-                    Err(error) => self.notice = Some(format!("Could not read folder: {error}")),
+                    Err(error) => self.notify(format!("Could not read folder: {error}")),
                 }
             } else {
                 files.push(path);
@@ -194,23 +204,42 @@ impl App {
             if !path.is_file() || self.files.iter().any(|entry| entry.path == path) {
                 continue;
             }
-            let select_initial = self.files.is_empty();
             let id = self.next_id;
             self.next_id += 1;
             let size = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let cancel = Arc::new(AtomicBool::new(false));
             self.files.push(FileEntry {
                 id,
                 path: path.clone(),
                 size,
-                algorithm: self.algorithm,
                 status: Status::Hashing,
                 progress: 0.0,
                 hashes: Vec::new(),
                 inspection: None,
-                selected: select_initial,
+                selected: false,
+                cancel: cancel.clone(),
             });
             self.inspected.get_or_insert(id);
-            spawn_hash(id, path, size, self.tx.clone(), ctx.clone());
+            spawn_hash(id, path, size, cancel, self.tx.clone(), ctx.clone());
+        }
+    }
+
+    fn notify(&mut self, message: impl Into<String>) {
+        self.notice = Some((message.into(), Instant::now()));
+    }
+
+    /// Adds one file (if new) and makes it the inspected/compared item.
+    fn add_and_inspect(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.add_paths([path.clone()], ctx);
+        if let Some(entry) = self.files.iter().find(|entry| entry.path == path) {
+            self.inspected = Some(entry.id);
+            self.verification = None;
+        }
+    }
+
+    fn pick_files(&mut self, ctx: &egui::Context) {
+        if let Some(paths) = rfd::FileDialog::new().set_title("Add files").pick_files() {
+            self.add_paths(paths, ctx);
         }
     }
 
@@ -234,10 +263,10 @@ impl App {
                                 entry.hashes = hashes;
                                 entry.inspection = Some(inspection);
                                 entry.status = Status::Complete;
-                                if let Some(value) = entry.hash().map(str::to_owned) {
+                                if let Some(value) = entry.hash(self.algorithm).map(str::to_owned) {
                                     self.history.push(HistoryItem::Hash(
                                         entry.path.clone(),
-                                        entry.algorithm,
+                                        self.algorithm,
                                         value,
                                     ));
                                 }
@@ -268,6 +297,9 @@ impl App {
                 .iter()
                 .any(|entry| entry.id == id && entry.selected)
         });
+        for entry in self.files.iter().filter(|entry| entry.selected) {
+            entry.cancel.store(true, Ordering::Relaxed);
+        }
         self.files.retain(|entry| !entry.selected);
         if inspected_removed {
             self.inspected = self.files.first().map(|entry| entry.id);
@@ -280,7 +312,6 @@ impl App {
             .iter_mut()
             .filter(|entry| entry.selected && !matches!(entry.status, Status::Hashing))
         {
-            entry.algorithm = self.algorithm;
             entry.status = Status::Hashing;
             entry.progress = 0.0;
             entry.hashes.clear();
@@ -289,6 +320,7 @@ impl App {
                 entry.id,
                 entry.path.clone(),
                 entry.size,
+                entry.cancel.clone(),
                 self.tx.clone(),
                 ctx.clone(),
             );
@@ -325,7 +357,7 @@ impl App {
             }
             report.push('\n');
         }
-        self.notice = Some(match fs::write(&path, report) {
+        self.notify(match fs::write(&path, report) {
             Ok(()) => format!("Report saved to {}", path.display()),
             Err(error) => format!("Could not save report: {error}"),
         });
@@ -432,12 +464,12 @@ impl App {
             }
         }
         if entries.is_empty() {
-            self.notice = Some("No completed files to put in a manifest".into());
+            self.notify("No completed files to put in a manifest");
             return;
         }
         let written = format_manifest(&entries, format)
             .and_then(|text| fs::write(&output, text).map_err(Into::into));
-        self.notice = Some(match written {
+        self.notify(match written {
             Ok(()) if skipped > 0 => format!(
                 "Manifest saved to {} ({skipped} unfinished or forensic-image item(s) left out)",
                 output.display()
@@ -458,12 +490,12 @@ impl App {
         match read_hash_list(&path) {
             Ok(found) => {
                 if found.is_empty() {
-                    self.notice = Some(format!("No hashes found in {}", file_name(&path)));
+                    self.notify(format!("No hashes found in {}", file_name(&path)));
                 }
                 self.hash_list = found;
                 self.hash_list_path = Some(path);
             }
-            Err(error) => self.notice = Some(format!("Could not read hashes: {error:#}")),
+            Err(error) => self.notify(format!("Could not read hashes: {error:#}")),
         }
     }
 
@@ -477,9 +509,63 @@ impl App {
         };
         match matched {
             Some(matched) => self.history.push(HistoryItem::Verification(label, matched)),
-            None => self.notice = Some(report.note),
+            None => self.notify(report.note),
         }
         matched
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let typing = ctx.egui_wants_keyboard_input();
+        let (open, delete) = ctx.input(|input| {
+            (
+                input.modifiers.command && input.key_pressed(egui::Key::O),
+                !typing
+                    && (input.key_pressed(egui::Key::Delete)
+                        || input.key_pressed(egui::Key::Backspace)),
+            )
+        });
+        if open {
+            self.page = Page::Files;
+            self.pick_files(ctx);
+        }
+        if delete && self.page == Page::Files {
+            self.remove_selected();
+        }
+    }
+
+    fn toast(&mut self, ctx: &egui::Context) {
+        let Some((message, shown)) = &self.notice else {
+            return;
+        };
+        let elapsed = shown.elapsed();
+        if elapsed >= NOTICE_DURATION {
+            self.notice = None;
+            return;
+        }
+        let message = message.clone();
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("notice"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -20.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(card_fill(self.dark))
+                    .stroke(border(self.dark))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .shadow(ui.visuals().popup_shadow)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(message);
+                            dismiss = ui.small_button("Dismiss").clicked();
+                        });
+                    });
+            });
+        if dismiss {
+            self.notice = None;
+        } else {
+            ctx.request_repaint_after(NOTICE_DURATION - elapsed);
+        }
     }
 
     fn sidebar(&mut self, root: &mut egui::Ui, ctx: &egui::Context) {
@@ -505,12 +591,6 @@ impl App {
                             apply_theme(ctx, true);
                         }
                     });
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Integrity for a safer tomorrow.")
-                            .small()
-                            .weak(),
-                    );
                     ui.separator();
                 });
             });
@@ -525,9 +605,13 @@ impl App {
                     if let Some(logo) = &self.logo {
                         ui.image((logo.id(), Vec2::splat(22.0)));
                     }
-                    ui.label(RichText::new("H A S H  D E S K").size(16.0).strong());
+                    ui.label(RichText::new("Hasher").size(16.0).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Small files. Greater trust.").small().weak());
+                        ui.label(
+                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .small()
+                                .weak(),
+                        );
                     });
                 });
             });
@@ -544,14 +628,25 @@ impl App {
             .show(root, |ui| {
                 let Some(entry) = self.inspected() else {
                     ui.centered_and_justified(|ui| {
-                        ui.label(RichText::new("Select a file to inspect").weak());
+                        ui.label(RichText::new("Select a file to see its details").weak());
                     });
                     return;
                 };
+                let algorithm = self.algorithm;
                 let path = entry.path.clone();
                 let size = entry.size;
-                let algorithm = entry.algorithm;
-                let hash = entry.hash().map(str::to_owned);
+                let hash = entry.hash(algorithm).map(str::to_owned);
+                let (box_text, box_color) = match &entry.status {
+                    Status::Hashing => (
+                        format!("Hashing… {:.0}%", entry.progress * 100.0),
+                        ui.visuals().weak_text_color(),
+                    ),
+                    Status::Failed(error) => (format!("Could not hash: {error}"), RED),
+                    Status::Complete => (
+                        hash.clone().unwrap_or_default(),
+                        ui.visuals().strong_text_color(),
+                    ),
+                };
                 let hashes = entry.hashes.clone();
                 let inspection = entry.inspection.clone();
                 let metadata = path.metadata().ok();
@@ -569,18 +664,14 @@ impl App {
                     "Read and write"
                 };
                 ui.horizontal(|ui| {
-                    Frame::new()
-                        .fill(ui.visuals().faint_bg_color)
-                        .stroke(border(self.dark))
-                        .corner_radius(CornerRadius::same(5))
-                        .inner_margin(Margin::symmetric(6, 5))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("FILE").monospace().size(9.0).strong());
-                        });
+                    file_badge(ui, 38.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(file_name(&path)).size(14.0).strong());
-                        ui.label(RichText::new(format_bytes(size)).size(12.0).weak());
-                        ui.label(RichText::new(algorithm.to_string()).size(12.0).weak());
+                        ui.add(
+                            egui::Label::new(RichText::new(file_name(&path)).size(15.0).strong())
+                                .truncate(),
+                        )
+                        .on_hover_text(path.display().to_string());
+                        ui.label(RichText::new(format_bytes(size)).small().weak());
                     });
                 });
                 ui.add_space(10.0);
@@ -591,31 +682,36 @@ impl App {
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.set_min_height(92.0);
-                        ui.label(
-                            RichText::new(hash.as_deref().unwrap_or("Hashing…"))
-                                .monospace()
-                                .small(),
-                        );
+                        ui.set_min_height(84.0);
+                        ui.label(RichText::new(algorithm.to_string()).small().weak().strong());
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(box_text).monospace().color(box_color));
                     });
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
                     if ui
                         .add_enabled(
                             hash.is_some(),
                             egui::Button::new(RichText::new("Copy hash").color(Color32::WHITE))
                                 .fill(BLUE)
-                                .min_size(Vec2::new(146.0, 36.0)),
+                                .min_size(Vec2::new(width, 36.0)),
                         )
                         .clicked()
                     {
                         Self::copy(ctx, hash.clone().unwrap_or_default());
-                        self.notice = Some("Hash copied to clipboard".into());
+                        self.notify(format!("{algorithm} copied to clipboard"));
                     }
                     if ui
-                        .add_sized([146.0, 36.0], egui::Button::new("Export report"))
+                        .add_enabled(
+                            !hashes.is_empty(),
+                            egui::Button::new("Copy all").min_size(Vec2::new(width, 36.0)),
+                        )
+                        .on_hover_text("Copy every computed hash")
                         .clicked()
                     {
-                        self.export();
+                        Self::copy(ctx, format_results(&hashes));
+                        self.notify("All hashes copied to clipboard");
                     }
                 });
                 ui.add_space(4.0);
@@ -631,7 +727,6 @@ impl App {
                         }
                         detail(ui, "Access", access);
                         detail(ui, "Size", &format_bytes(size));
-                        detail(ui, "Algorithm", &algorithm.to_string());
                         if let Some(info) = inspection.as_ref() {
                             detail(ui, "Segments", &info.segment_count.to_string());
                             if !info.note.is_empty() {
@@ -669,35 +764,37 @@ impl App {
                         }
                         if !hashes.is_empty() {
                             ui.add_space(8.0);
-                            egui::CollapsingHeader::new("All computed hashes")
-                                .default_open(false)
+                            egui::CollapsingHeader::new("All hashes")
+                                .default_open(true)
                                 .show(ui, |ui| {
-                                    ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                                        for result in hashes {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
+                                    for result in hashes {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    result.algorithm == self.algorithm,
                                                     RichText::new(result.algorithm.to_string())
                                                         .small()
                                                         .strong(),
-                                                );
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if ui.small_button("Copy").clicked() {
-                                                            Self::copy(ctx, result.value.clone());
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            ui.label(
-                                                RichText::new(result.value)
-                                                    .monospace()
-                                                    .small()
-                                                    .weak(),
+                                                )
+                                                .on_hover_text("Show this algorithm everywhere")
+                                                .clicked()
+                                            {
+                                                self.algorithm = result.algorithm;
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("Copy").clicked() {
+                                                        Self::copy(ctx, result.value.clone());
+                                                    }
+                                                },
                                             );
-                                            ui.add_space(5.0);
-                                        }
-                                    });
+                                        });
+                                        ui.label(
+                                            RichText::new(result.value).monospace().small().weak(),
+                                        );
+                                        ui.add_space(4.0);
+                                    }
                                 });
                         }
                     });
@@ -705,29 +802,49 @@ impl App {
     }
 
     fn files_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let compact = ui.available_width() < 1000.0;
-        ui.horizontal(|ui| {
+        let any_selected = self.files.iter().any(|entry| entry.selected);
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
                     egui::Button::new(RichText::new("+  Add files").color(Color32::WHITE))
                         .fill(BLUE)
-                        .min_size(Vec2::new(92.0, 36.0)),
+                        .min_size(Vec2::new(104.0, 36.0)),
                 )
+                .on_hover_text(format!("{SHORTCUT_PREFIX}O"))
                 .clicked()
-                && let Some(paths) = rfd::FileDialog::new().set_title("Add files").pick_files()
             {
-                self.add_paths(paths, ctx);
+                self.pick_files(ctx);
             }
             if ui.button("Add folder").clicked()
                 && let Some(folder) = rfd::FileDialog::new().set_title("Add folder").pick_folder()
             {
                 self.add_paths([folder], ctx);
             }
-            if ui.button("Remove").clicked() {
+            if ui
+                .add_enabled(any_selected, egui::Button::new("Remove"))
+                .on_hover_text("Remove the ticked files (Delete)")
+                .clicked()
+            {
                 self.remove_selected();
             }
-            ui.menu_button("Export manifest", |ui| {
-                let algorithm = self.algorithm;
+            if ui
+                .add_enabled(any_selected, egui::Button::new("Re-hash"))
+                .on_hover_text("Read the ticked files again, e.g. after they changed on disk")
+                .clicked()
+            {
+                self.rehash_selected(ctx);
+            }
+            ui.separator();
+            ui.label(RichText::new("Algorithm").weak());
+            algorithm_picker(ui, &mut self.algorithm);
+            let algorithm = self.algorithm;
+            ui.menu_button("Export", |ui| {
+                if ui.button("Hash report (.txt/.log)…").clicked() {
+                    ui.close();
+                    self.export();
+                }
+                ui.separator();
+                ui.label(RichText::new("Checksum manifest").small().weak());
                 for (label, format) in [
                     (
                         format!("GNU / SHA256SUMS ({algorithm})…"),
@@ -742,98 +859,77 @@ impl App {
                     }
                 }
             });
-            if !compact {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Rehash selected").clicked() {
-                        self.rehash_selected(ctx);
-                    }
-                    for algorithm in Algorithm::ALL.into_iter().rev() {
-                        if ui
-                            .selectable_label(self.algorithm == algorithm, algorithm.to_string())
-                            .clicked()
-                        {
-                            self.algorithm = algorithm;
-                        }
-                    }
-                    ui.label("Algorithm");
-                });
-            }
         });
-        if compact {
-            ui.horizontal(|ui| {
-                ui.label("Algorithm");
-                for algorithm in Algorithm::ALL {
-                    if ui
-                        .selectable_label(self.algorithm == algorithm, algorithm.to_string())
-                        .clicked()
-                    {
-                        self.algorithm = algorithm;
-                    }
-                }
-                if ui.button("Rehash selected").clicked() {
-                    self.rehash_selected(ctx);
-                }
-            });
-        }
         ui.add_space(12.0);
+        let algorithm = self.algorithm;
+        // Leave room for the status line under the table.
+        let table_height = (ui.available_height() - 44.0).max(180.0);
         Frame::new()
             .fill(card_fill(self.dark))
             .stroke(border(self.dark))
             .corner_radius(CornerRadius::same(8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                table_header(ui, &mut self.files, &mut self.column_ratios);
+                ui.set_height(table_height);
+                table_header(ui, &mut self.files, &mut self.column_ratios, algorithm);
                 ui.separator();
                 let column_ratios = self.column_ratios;
-                ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.set_min_height(260.0);
-                    if self.files.is_empty() {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 220.0),
-                            Layout::centered_and_justified(egui::Direction::TopDown),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "Add files, choose a folder, or drag items into this window",
-                                    )
-                                    .weak(),
-                                );
-                            },
-                        );
-                    } else {
-                        let mut inspect = None;
-                        for entry in &mut self.files {
-                            if file_row(
+                ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        if self.files.is_empty() {
+                            empty_state(
                                 ui,
-                                entry,
-                                self.inspected == Some(entry.id),
-                                column_ratios,
-                            ) {
-                                inspect = Some(entry.id);
+                                "Drop files or folders here",
+                                &format!(
+                                    "Or use Add files ({SHORTCUT_PREFIX}O) or Add folder. Every algorithm is computed in one pass."
+                                ),
+                            );
+                        } else {
+                            let mut inspect = None;
+                            for entry in &mut self.files {
+                                if file_row(
+                                    ui,
+                                    entry,
+                                    self.inspected == Some(entry.id),
+                                    column_ratios,
+                                    algorithm,
+                                ) {
+                                    inspect = Some(entry.id);
+                                }
+                            }
+                            if let Some(id) = inspect {
+                                self.inspected = Some(id);
                             }
                         }
-                        if let Some(id) = inspect {
-                            self.inspected = Some(id);
-                        }
-                    }
-                });
+                    });
             });
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             let selected = self.files.iter().filter(|entry| entry.selected).count();
-            ui.label(
-                RichText::new(format!("{selected} of {} files selected", self.files.len())).weak(),
-            );
+            let summary = if selected > 0 {
+                format!("{selected} of {} files ticked", self.files.len())
+            } else {
+                format!("{} file(s)", self.files.len())
+            };
+            ui.label(RichText::new(summary).weak());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let active = self
                     .files
                     .iter()
                     .filter(|entry| matches!(entry.status, Status::Hashing))
                     .count();
-                if active == 0 {
-                    status_cell(ui, 150.0, "All tasks complete", GREEN);
-                } else {
-                    status_cell(ui, 150.0, &format!("Hashing {active} file(s)"), CYAN);
+                let failed = self
+                    .files
+                    .iter()
+                    .filter(|entry| matches!(entry.status, Status::Failed(_)))
+                    .count();
+                if active > 0 {
+                    status_cell(ui, 170.0, &format!("Hashing {active} file(s)"), CYAN);
+                } else if failed > 0 {
+                    status_cell(ui, 170.0, &format!("{failed} file(s) failed"), RED);
+                } else if !self.files.is_empty() {
+                    status_cell(ui, 170.0, "All files hashed", GREEN);
                 }
             });
         });
@@ -849,11 +945,16 @@ impl App {
         ui.add_space(14.0);
 
         let selected = self.inspected().map(|entry| {
+            let status = match &entry.status {
+                Status::Hashing => format!("Hashing… {:.0}%", entry.progress * 100.0),
+                Status::Complete => "Ready to compare".to_owned(),
+                Status::Failed(error) => format!("Could not hash: {error}"),
+            };
             (
                 file_name(&entry.path),
                 entry.path.display().to_string(),
                 entry.size,
-                entry.algorithm,
+                status,
                 entry.hashes.clone(),
             )
         });
@@ -868,13 +969,45 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("DIRECT COMPARISON").small().weak().strong());
-                        ui.label(RichText::new("Selected queue item").strong().size(16.0));
+                        ui.label(RichText::new("Compare a file").strong().size(16.0));
                     });
+                    let mut choose = false;
+                    let mut pick = None;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("View file queue").clicked() {
-                            self.page = Page::Files;
-                        }
+                        choose = ui.button("Choose file…").clicked();
+                        let current = selected
+                            .as_ref()
+                            .map_or("Pick from queue".to_owned(), |item| item.0.clone());
+                        egui::ComboBox::from_id_salt("verify_file")
+                            .selected_text(current)
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                if self.files.is_empty() {
+                                    ui.label(RichText::new("The queue is empty").weak());
+                                }
+                                for entry in &self.files {
+                                    if ui
+                                        .selectable_label(
+                                            self.inspected == Some(entry.id),
+                                            file_name(&entry.path),
+                                        )
+                                        .clicked()
+                                    {
+                                        pick = Some(entry.id);
+                                    }
+                                }
+                            });
                     });
+                    if let Some(id) = pick {
+                        self.inspected = Some(id);
+                        self.verification = None;
+                    }
+                    if choose
+                        && let Some(path) =
+                            rfd::FileDialog::new().set_title("Choose a file").pick_file()
+                    {
+                        self.add_and_inspect(path, ctx);
+                    }
                 });
                 ui.add_space(10.0);
                 ui.separator();
@@ -889,7 +1022,7 @@ impl App {
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_min_width(left_width);
-                            if let Some((name, path, size, algorithm, _)) = &selected {
+                            if let Some((name, path, size, status, _)) = &selected {
                                 ui.horizontal(|ui| {
                                     file_badge(ui, 38.0);
                                     ui.vertical(|ui| {
@@ -898,7 +1031,7 @@ impl App {
                                     });
                                 });
                                 ui.add_space(12.0);
-                                detail(ui, "Algorithm", &algorithm.to_string());
+                                detail(ui, "Status", status);
                                 ui.add_space(2.0);
                                 ui.label(RichText::new("Path").small().weak());
                                 ui.add(
@@ -914,7 +1047,7 @@ impl App {
                                     |ui| {
                                         ui.label(
                                             RichText::new(
-                                                "Select a completed file from the queue first",
+                                                "Choose a file, pick one from the queue, or drop one here",
                                             )
                                             .weak(),
                                         );
@@ -941,37 +1074,25 @@ impl App {
                             let can_verify = selected
                                 .as_ref()
                                 .is_some_and(|(_, _, _, _, hashes)| !hashes.is_empty());
-                            let verify_clicked = ui
-                                .horizontal(|ui| {
-                                    let input_width = (ui.available_width() - 158.0).max(160.0);
-                                    ui.add_sized(
-                                        [input_width, 38.0],
-                                        egui::TextEdit::singleline(&mut self.checksum)
-                                            .font(TextStyle::Monospace)
-                                            .hint_text("Paste checksum here"),
-                                    );
-                                    ui.add_enabled(
-                                        can_verify,
-                                        egui::Button::new(
-                                            RichText::new("Verify checksum").color(Color32::WHITE),
-                                        )
-                                        .fill(BLUE)
-                                        .min_size(Vec2::new(148.0, 38.0)),
-                                    )
-                                    .clicked()
-                                })
-                                .inner;
+                            let (verify_clicked, edited) =
+                                checksum_input(ui, &mut self.checksum, "Verify checksum", can_verify);
+                            if edited {
+                                self.verification = None;
+                            }
                             if verify_clicked && let Some((name, _, _, _, hashes)) = &selected {
                                 let expected = self.checksum.clone();
                                 self.verification =
                                     self.compare(&expected, hashes, format!("Checksum: {name}"));
                             }
-                            if ui
-                                .small_button("Read hashes from .txt/.log…")
-                                .clicked()
-                            {
-                                self.load_hash_list();
-                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button("Read hashes from .txt/.log…")
+                                    .clicked()
+                                {
+                                    self.load_hash_list();
+                                }
+                                detected_hint(ui, &self.checksum);
+                            });
                             ui.add_space(6.0);
                             verification_banner(ui, self.verification, can_verify, self.dark);
                         },
@@ -1009,7 +1130,8 @@ impl App {
                             for result in &self.hash_list {
                                 ui.horizontal(|ui| {
                                     if ui.small_button("Use").clicked() {
-                                        self.checksum = result.value.clone();
+                                        self.checksum =
+                                            format!("{}: {}", result.algorithm, result.value);
                                         self.verification = None;
                                     }
                                     if ui.small_button("Copy").clicked() {
@@ -1064,7 +1186,7 @@ impl App {
                             .add_enabled(
                                 !self.manifest_working,
                                 egui::Button::new(
-                                    RichText::new("Open manifest…").color(Color32::WHITE),
+                                    RichText::new("Check manifest…").color(Color32::WHITE),
                                 )
                                 .fill(BLUE)
                                 .min_size(Vec2::new(140.0, 36.0)),
@@ -1135,10 +1257,10 @@ impl App {
                         Layout::centered_and_justified(egui::Direction::TopDown),
                         |ui| {
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("No manifest open").strong());
+                                ui.label(RichText::new("No manifest checked yet").strong());
                                 ui.label(
                                     RichText::new(
-                                        "Open a checksum manifest to verify every listed file.",
+                                        "Choose or drop a checksum manifest to verify every listed file.",
                                     )
                                     .weak(),
                                 );
@@ -1166,23 +1288,18 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "{} file(s) checked",
+                                "{matches} of {} file(s) match",
                                 self.manifest_results.len()
                             ))
                             .small()
                             .weak(),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            status_cell(
-                                ui,
-                                150.0,
-                                if failures == 0 {
-                                    "All files match"
-                                } else {
-                                    "Attention required"
-                                },
-                                if failures == 0 { GREEN } else { RED },
-                            );
+                            if failures == 0 {
+                                status_cell(ui, 170.0, "All files match", GREEN);
+                            } else {
+                                status_cell(ui, 170.0, &format!("{failures} need attention"), RED);
+                            }
                         });
                     });
                 }
@@ -1219,24 +1336,53 @@ impl App {
                     self.text_hashes = hash_bytes(self.text.as_bytes());
                     self.text_verification = None;
                 }
-                ui.add_space(10.0);
-                for result in &self.text_hashes {
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Copy").clicked() {
-                            Self::copy(ctx, result.value.clone());
-                        }
-                        ui.add_sized(
-                            [72.0, 18.0],
-                            egui::Label::new(
-                                RichText::new(result.algorithm.to_string()).small().strong(),
-                            ),
-                        );
-                        ui.add(
-                            egui::Label::new(RichText::new(&result.value).monospace().small())
-                                .truncate(),
-                        )
-                        .on_hover_text(&result.value);
-                    });
+                ui.label(
+                    RichText::new(format!(
+                        "{} character(s) · {} byte(s)",
+                        self.text.chars().count(),
+                        self.text.len()
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(8.0);
+                for (index, result) in self.text_hashes.iter().enumerate() {
+                    let current = result.algorithm == self.algorithm;
+                    Frame::new()
+                        .fill(if current {
+                            BLUE.linear_multiply(0.10)
+                        } else if index % 2 == 0 {
+                            ui.visuals().faint_bg_color.linear_multiply(0.5)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [72.0, 26.0],
+                                    egui::Label::new(
+                                        RichText::new(result.algorithm.to_string())
+                                            .small()
+                                            .strong(),
+                                    ),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Copy").clicked() {
+                                        Self::copy(ctx, result.value.clone());
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&result.value).monospace().small(),
+                                        )
+                                        .truncate()
+                                        .halign(Align::Min),
+                                    )
+                                    .on_hover_text(&result.value);
+                                });
+                            });
+                        });
                 }
             });
         ui.add_space(14.0);
@@ -1249,37 +1395,39 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new("Expected checksum").strong());
                 ui.add_space(6.0);
-                let clicked = ui
-                    .horizontal(|ui| {
-                        let input_width = (ui.available_width() - 158.0).max(160.0);
-                        ui.add_sized(
-                            [input_width, 38.0],
-                            egui::TextEdit::singleline(&mut self.text_expected)
-                                .font(TextStyle::Monospace)
-                                .hint_text("Paste checksum here"),
-                        );
-                        ui.add(
-                            egui::Button::new(RichText::new("Verify text").color(Color32::WHITE))
-                                .fill(BLUE)
-                                .min_size(Vec2::new(148.0, 38.0)),
-                        )
-                        .clicked()
-                    })
-                    .inner;
+                let (clicked, edited) =
+                    checksum_input(ui, &mut self.text_expected, "Verify text", true);
+                if edited {
+                    self.text_verification = None;
+                }
+                detected_hint(ui, &self.text_expected);
                 if clicked {
                     let expected = self.text_expected.clone();
                     let hashes = self.text_hashes.clone();
-                    self.text_verification = self.compare(&expected, &hashes, "Text".into());
+                    self.text_verification =
+                        self.compare(&expected, &hashes, "Text: typed text".into());
                 }
                 ui.add_space(10.0);
                 verification_banner(ui, self.text_verification, true, self.dark);
             });
     }
 
-    fn history_page(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn history_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.set_min_width(ui.available_width());
-        ui.heading("Completed work");
-        ui.label(RichText::new("History is kept for this session only.").weak());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading("History");
+                ui.label(RichText::new("Kept for this session only.").weak());
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(!self.history.is_empty(), egui::Button::new("Clear"))
+                    .clicked()
+                {
+                    self.history.clear();
+                }
+            });
+        });
         ui.add_space(14.0);
         Frame::new()
             .fill(card_fill(self.dark))
@@ -1306,15 +1454,22 @@ impl App {
                         },
                     );
                 } else {
-                    ScrollArea::vertical().show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        for (index, item) in self.history.iter().rev().enumerate() {
-                            if let Some(value) = history_row(ui, item, index, self.dark) {
-                                Self::copy(ctx, value);
+                    let mut copied = None;
+                    ScrollArea::vertical()
+                        .max_height((ui.available_height() - 30.0).max(160.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            for (index, item) in self.history.iter().rev().enumerate() {
+                                if let Some(value) = history_row(ui, item, index, self.dark) {
+                                    copied = Some(value);
+                                }
+                                ui.separator();
                             }
-                            ui.separator();
-                        }
-                    });
+                        });
+                    if let Some(value) = copied {
+                        Self::copy(ctx, value);
+                        self.notify("Hash copied to clipboard");
+                    }
                 }
             });
         ui.add_space(8.0);
@@ -1331,7 +1486,7 @@ impl eframe::App for App {
         let ctx = root.ctx().clone();
         self.ensure_logo(&ctx);
         self.poll(&ctx);
-        let dropped = ctx.input(|input| {
+        let mut dropped = ctx.input(|input| {
             input
                 .raw
                 .dropped_files
@@ -1339,25 +1494,22 @@ impl eframe::App for App {
                 .map(|file| file.path().to_path_buf())
                 .collect::<Vec<_>>()
         });
-        if !dropped.is_empty() {
+        if self.page == Page::Verify && dropped.len() == 1 && dropped[0].is_file() {
+            // On Verify a dropped manifest is checked; any other file becomes the comparison target.
+            let path = dropped.remove(0);
+            if looks_like_manifest(&path) {
+                self.open_manifest(path, &ctx);
+            } else {
+                self.add_and_inspect(path, &ctx);
+            }
+        } else if !dropped.is_empty() {
             self.page = Page::Files;
             self.add_paths(dropped, &ctx);
         }
+        self.shortcuts(&ctx);
         self.header(root);
         self.sidebar(root, &ctx);
         self.inspector(root, &ctx);
-        if let Some(notice) = self.notice.clone() {
-            egui::Panel::bottom("notice")
-                .show_separator_line(false)
-                .show(root, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(notice);
-                        if ui.small_button("Dismiss").clicked() {
-                            self.notice = None;
-                        }
-                    });
-                });
-        }
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -1366,10 +1518,19 @@ impl eframe::App for App {
             )
             .show(root, |ui| match self.page {
                 Page::Files => self.files_page(ui, &ctx),
-                Page::Text => self.text_page(ui, &ctx),
-                Page::Verify => self.verify_page(ui, &ctx),
                 Page::History => self.history_page(ui, &ctx),
+                Page::Text | Page::Verify => {
+                    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                        if self.page == Page::Text {
+                            self.text_page(ui, &ctx);
+                        } else {
+                            self.verify_page(ui, &ctx);
+                        }
+                    });
+                }
             });
+        self.toast(&ctx);
+        drop_overlay(&ctx, self.page);
         if self
             .files
             .iter()
@@ -1387,18 +1548,31 @@ impl eframe::App for App {
             &Saved {
                 dark: self.dark,
                 algorithm: self.algorithm,
-                column_ratios: self.column_ratios,
+                columns: self.column_ratios,
             },
         );
     }
 }
 
-fn spawn_hash(id: u64, path: PathBuf, total: u64, tx: Sender<WorkerMessage>, ctx: egui::Context) {
+#[cfg(target_os = "macos")]
+const SHORTCUT_PREFIX: &str = "Cmd+";
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT_PREFIX: &str = "Ctrl+";
+
+fn spawn_hash(
+    id: u64,
+    path: PathBuf,
+    total: u64,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) {
     std::thread::spawn(move || {
         let progress = |done| {
             let connected = tx.send(WorkerMessage::Progress(id, done, total)).is_ok();
             ctx.request_repaint();
-            connected
+            // Returning false stops the hasher; set when the file is removed from the queue.
+            connected && !cancel.load(Ordering::Relaxed)
         };
         let result = if is_ewf_path(&path) {
             hash_ewf_media_with_progress(&path, progress)
@@ -1494,32 +1668,39 @@ fn nav(ui: &mut egui::Ui, page: &mut Page, target: Page, label: &str) {
     }
 }
 
-fn table_header(ui: &mut egui::Ui, files: &mut [FileEntry], column_ratios: &mut [f32; 5]) {
+fn table_header(
+    ui: &mut egui::Ui,
+    files: &mut [FileEntry],
+    column_ratios: &mut [f32; 4],
+    algorithm: Algorithm,
+) {
     let available = ui.available_width();
     let usable = table_usable_width(available);
     let widths = table_widths(available, *column_ratios);
-    let auto_widths = content_widths(ui, files);
+    let auto_widths = content_widths(ui, files, algorithm);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let mut all_selected = !files.is_empty() && files.iter().all(|entry| entry.selected);
         if ui
             .add_sized(
-                [SELECT_COLUMN_WIDTH, 36.0],
+                [SELECT_COLUMN_WIDTH, ROW_HEIGHT],
                 egui::Checkbox::without_text(&mut all_selected),
             )
+            .on_hover_text("Tick all")
             .changed()
         {
             for entry in files {
                 entry.selected = all_selected;
             }
         }
+        let hash_title = format!("{algorithm} hash");
         for (index, (width, title)) in widths
             .into_iter()
-            .zip(["Files", "Size", "Algorithm", "Status", "Progress"])
+            .zip(["File", "Size", hash_title.as_str(), "Status"])
             .enumerate()
         {
-            label_cell(ui, width, RichText::new(title).strong());
-            if index < 4 {
+            label_cell(ui, width, RichText::new(title).small().strong().weak());
+            if index < 3 {
                 column_resize_handle(ui, index, column_ratios, usable, auto_widths[index]);
             }
         }
@@ -1530,68 +1711,77 @@ fn file_row(
     ui: &mut egui::Ui,
     entry: &mut FileEntry,
     inspected: bool,
-    column_ratios: [f32; 5],
+    column_ratios: [f32; 4],
+    algorithm: Algorithm,
 ) -> bool {
-    let mut clicked = false;
     let widths = table_widths(ui.available_width(), column_ratios);
-    Frame::new()
-        .fill(if entry.selected {
-            BLUE.linear_multiply(0.12)
-        } else if inspected {
-            ui.visuals().faint_bg_color.linear_multiply(0.55)
-        } else {
-            Color32::TRANSPARENT
-        })
-        .show(ui, |ui| {
-            let row = ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_sized(
-                    [SELECT_COLUMN_WIDTH, 36.0],
-                    egui::Checkbox::without_text(&mut entry.selected),
-                );
-                for (index, width) in widths.into_iter().enumerate() {
-                    match index {
-                        0 => {
-                            let name = file_cell(ui, width, &file_name(&entry.path));
-                            clicked |= name.clicked();
+    let row_rect =
+        egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), ROW_HEIGHT));
+    let hovered = ui.rect_contains_pointer(row_rect);
+    let fill = if inspected {
+        BLUE.linear_multiply(0.16)
+    } else if entry.selected {
+        BLUE.linear_multiply(0.07)
+    } else if hovered {
+        ui.visuals().faint_bg_color.linear_multiply(0.8)
+    } else {
+        Color32::TRANSPARENT
+    };
+    Frame::new().fill(fill).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_sized(
+                [SELECT_COLUMN_WIDTH, ROW_HEIGHT],
+                egui::Checkbox::without_text(&mut entry.selected),
+            );
+            for (index, width) in widths.into_iter().enumerate() {
+                match index {
+                    0 => file_cell(ui, width, &file_name(&entry.path))
+                        .on_hover_text(entry.path.display().to_string()),
+                    1 => label_cell(ui, width, RichText::new(format_bytes(entry.size)).weak()),
+                    2 => match entry.hash(algorithm) {
+                        Some(hash) => ui
+                            .add_sized(
+                                [width, ROW_HEIGHT],
+                                egui::Label::new(RichText::new(hash).monospace().small())
+                                    .truncate()
+                                    .halign(Align::Min),
+                            )
+                            .on_hover_text(hash),
+                        None => label_cell(ui, width, RichText::new("—").weak()),
+                    },
+                    3 => match &entry.status {
+                        Status::Hashing => progress_cell(ui, width, entry.progress),
+                        Status::Complete => status_cell(ui, width, "Complete", GREEN),
+                        Status::Failed(error) => {
+                            status_cell(ui, width, "Failed", RED).on_hover_text(error)
                         }
-                        1 => {
-                            label_cell(ui, width, format_bytes(entry.size));
-                        }
-                        2 => {
-                            label_cell(ui, width, entry.algorithm.to_string());
-                        }
-                        3 => match &entry.status {
-                            Status::Hashing => {
-                                label_cell(ui, width, "Hashing");
-                            }
-                            Status::Complete => {
-                                status_cell(ui, width, "Complete", GREEN);
-                            }
-                            Status::Failed(error) => {
-                                status_cell(ui, width, "Failed", RED).on_hover_text(error);
-                            }
-                        },
-                        4 => progress_cell(ui, width, entry.progress),
-                        _ => unreachable!(),
-                    }
-                    if index < 4 {
-                        ui.allocate_space(Vec2::new(RESIZE_HANDLE_WIDTH, 36.0));
-                    }
+                    },
+                    _ => unreachable!(),
+                };
+                if index < 3 {
+                    ui.allocate_space(Vec2::new(RESIZE_HANDLE_WIDTH, ROW_HEIGHT));
                 }
-            });
-            clicked |= row.response.clicked();
+            }
         });
+    });
+    if inspected {
+        let accent = egui::Rect::from_min_size(row_rect.min, Vec2::new(3.0, ROW_HEIGHT));
+        ui.painter().rect_filled(accent, CornerRadius::ZERO, BLUE);
+    }
     ui.separator();
-    clicked
+    hovered && ui.input(|input| input.pointer.primary_clicked())
 }
 
 fn label_cell(ui: &mut egui::Ui, width: f32, text: impl Into<egui::WidgetText>) -> egui::Response {
-    ui.add_sized([width, 36.0], egui::Label::new(text).halign(Align::Min))
+    ui.add_sized(
+        [width, ROW_HEIGHT],
+        egui::Label::new(text).truncate().halign(Align::Min),
+    )
 }
 
 fn file_cell(ui: &mut egui::Ui, width: f32, name: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::hover());
     let color = ui.visuals().weak_text_color();
     let icon = egui::Rect::from_min_size(
         egui::pos2(rect.left(), rect.center().y - 8.5),
@@ -1612,22 +1802,25 @@ fn file_cell(ui: &mut egui::Ui, width: f32, name: &str) -> egui::Response {
             Stroke::new(1.0, color),
         );
     }
-    ui.painter().text(
-        egui::pos2(rect.left() + 24.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        name,
-        FontId::new(14.0, FontFamily::Proportional),
-        ui.visuals().text_color(),
-    );
+    // Clip so long names don't paint over the next column.
+    ui.painter()
+        .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
+        .text(
+            egui::pos2(rect.left() + 24.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::new(14.0, FontFamily::Proportional),
+            ui.visuals().strong_text_color(),
+        );
     response
 }
 
 fn status_cell(ui: &mut egui::Ui, width: f32, label: &str, color: Color32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::hover());
     let center = egui::pos2(rect.left() + 6.0, rect.center().y);
-    ui.painter().circle_filled(center, 6.0, color);
+    ui.painter().circle_filled(center, 4.5, color);
     ui.painter().text(
-        egui::pos2(rect.left() + 18.0, rect.center().y),
+        egui::pos2(rect.left() + 17.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::new(14.0, FontFamily::Proportional),
@@ -1636,11 +1829,12 @@ fn status_cell(ui: &mut egui::Ui, width: f32, label: &str, color: Color32) -> eg
     response
 }
 
-fn progress_cell(ui: &mut egui::Ui, width: f32, progress: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
-    let bar = egui::Rect::from_min_max(
-        egui::pos2(rect.left(), rect.center().y - 7.0),
-        egui::pos2(rect.right() - 46.0, rect.center().y + 7.0),
+fn progress_cell(ui: &mut egui::Ui, width: f32, progress: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::hover());
+    let bar_width = (width - 54.0).max(24.0);
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - 3.0),
+        Vec2::new(bar_width, 6.0),
     );
     ui.painter()
         .rect_filled(bar, CornerRadius::same(4), ui.visuals().extreme_bg_color);
@@ -1656,24 +1850,25 @@ fn progress_cell(ui: &mut egui::Ui, width: f32, progress: f32) {
             .rect_filled(filled, CornerRadius::same(4), CYAN);
     }
     ui.painter().text(
-        egui::pos2(bar.right() + 10.0, rect.center().y),
+        egui::pos2(bar.right() + 8.0, rect.center().y),
         Align2::LEFT_CENTER,
         format!("{:.0}%", progress * 100.0),
-        FontId::new(13.0, FontFamily::Proportional),
-        ui.visuals().text_color(),
+        FontId::new(12.0, FontFamily::Proportional),
+        ui.visuals().weak_text_color(),
     );
+    response
 }
 
 fn table_usable_width(available: f32) -> f32 {
-    (available - SELECT_COLUMN_WIDTH - RESIZE_HANDLE_WIDTH * 4.0).max(320.0)
+    (available - SELECT_COLUMN_WIDTH - RESIZE_HANDLE_WIDTH * 3.0).max(320.0)
 }
 
-fn table_widths(available: f32, ratios: [f32; 5]) -> [f32; 5] {
+fn table_widths(available: f32, ratios: [f32; 4]) -> [f32; 4] {
     let usable = table_usable_width(available);
     ratios.map(|ratio| usable * ratio)
 }
 
-fn content_widths(ui: &egui::Ui, files: &[FileEntry]) -> [f32; 5] {
+fn content_widths(ui: &egui::Ui, files: &[FileEntry], algorithm: Algorithm) -> [f32; 4] {
     let font = FontId::new(14.0, FontFamily::Proportional);
     let color = ui.visuals().text_color();
     let measure = |text: &str| {
@@ -1682,23 +1877,24 @@ fn content_widths(ui: &egui::Ui, files: &[FileEntry]) -> [f32; 5] {
             .size()
             .x
     };
+    let hash_width = ui
+        .painter()
+        .layout_no_wrap(
+            "0".repeat(algorithm.hex_len()),
+            FontId::new(12.0, FontFamily::Monospace),
+            color,
+        )
+        .size()
+        .x;
     let mut widths = [
-        measure("Files") + 38.0,
+        measure("File") + 38.0,
         measure("Size") + 24.0,
-        measure("Algorithm") + 24.0,
-        measure("Status") + 30.0,
-        170.0,
+        hash_width + 16.0,
+        measure("Complete") + 30.0,
     ];
     for entry in files {
         widths[0] = widths[0].max(measure(&file_name(&entry.path)) + 38.0);
         widths[1] = widths[1].max(measure(&format_bytes(entry.size)) + 24.0);
-        widths[2] = widths[2].max(measure(&entry.algorithm.to_string()) + 24.0);
-        let status = match &entry.status {
-            Status::Hashing => "Hashing",
-            Status::Complete => "Complete",
-            Status::Failed(_) => "Failed",
-        };
-        widths[3] = widths[3].max(measure(status) + 38.0);
     }
     widths
 }
@@ -1706,15 +1902,17 @@ fn content_widths(ui: &egui::Ui, files: &[FileEntry]) -> [f32; 5] {
 fn column_resize_handle(
     ui: &mut egui::Ui,
     index: usize,
-    ratios: &mut [f32; 5],
+    ratios: &mut [f32; 4],
     usable: f32,
     auto_width: f32,
 ) {
     let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(RESIZE_HANDLE_WIDTH, 36.0),
+        Vec2::new(RESIZE_HANDLE_WIDTH, ROW_HEIGHT),
         Sense::click_and_drag(),
     );
-    let response = response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+        .on_hover_text("Drag to resize, double-click to fit");
     let color = if response.hovered() || response.dragged() {
         BLUE
     } else {
@@ -1763,9 +1961,9 @@ fn history_header(ui: &mut egui::Ui) {
         for (width, title) in
             widths
                 .into_iter()
-                .zip(["Item", "Type", "Hash or activity", "Result", "Action"])
+                .zip(["Item", "Type", "Hash or activity", "Result", ""])
         {
-            label_cell(ui, width, RichText::new(title).strong());
+            label_cell(ui, width, RichText::new(title).small().strong().weak());
         }
     });
 }
@@ -1781,14 +1979,22 @@ fn history_row(ui: &mut egui::Ui, item: &HistoryItem, index: usize, dark: bool) 
             GREEN,
             Some(value.clone()),
         ),
-        HistoryItem::Verification(label, matched) => (
-            label.strip_prefix("Checksum: ").unwrap_or(label).to_owned(),
-            "Verification".to_owned(),
-            "Compared with expected checksum".to_owned(),
-            if *matched { "Match" } else { "Mismatch" },
-            if *matched { GREEN } else { RED },
-            None,
-        ),
+        HistoryItem::Verification(label, matched) => {
+            let (kind, name) = label.split_once(": ").unwrap_or(("Check", label));
+            let activity = match (kind, matched) {
+                ("Manifest", true) => "Every manifest entry matched",
+                ("Manifest", false) => "One or more manifest entries failed",
+                _ => "Compared with an expected checksum",
+            };
+            (
+                name.to_owned(),
+                format!("{kind} check"),
+                activity.to_owned(),
+                if *matched { "Match" } else { "Mismatch" },
+                if *matched { GREEN } else { RED },
+                None,
+            )
+        }
     };
     let mut copy = false;
     Frame::new()
@@ -1860,9 +2066,9 @@ fn verification_banner(
     let (message, color) = match verification {
         Some(true) => ("Verified — the checksums match", GREEN),
         Some(false) => ("Mismatch — do not trust this file", RED),
-        None if can_verify => ("Ready — paste a checksum to compare", CYAN),
+        None if can_verify => ("Ready — paste a checksum and press Enter", CYAN),
         None => (
-            "Select a completed file from the queue to begin",
+            "Choose a file to compare once it has finished hashing",
             ui.visuals().weak_text_color(),
         ),
     };
@@ -1900,7 +2106,7 @@ fn manifest_header(ui: &mut egui::Ui) {
                 .into_iter()
                 .zip(["File", "Algorithm", "Expected checksum", "Result"])
         {
-            label_cell(ui, width, RichText::new(title).strong());
+            label_cell(ui, width, RichText::new(title).small().strong().weak());
         }
     });
 }
@@ -1973,9 +2179,108 @@ fn digest_list(ui: &mut egui::Ui, title: &str, digests: &[HashResult], computed:
     }
 }
 
+fn algorithm_picker(ui: &mut egui::Ui, algorithm: &mut Algorithm) {
+    egui::ComboBox::from_id_salt("algorithm")
+        .selected_text(algorithm.to_string())
+        .width(110.0)
+        .show_ui(ui, |ui| {
+            for option in Algorithm::ALL {
+                ui.selectable_value(algorithm, option, option.to_string());
+            }
+        });
+}
+
+/// Single-line checksum field plus button; returns (submitted, edited). Enter also submits.
+fn checksum_input(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    button: &str,
+    enabled: bool,
+) -> (bool, bool) {
+    ui.horizontal(|ui| {
+        let input_width = (ui.available_width() - 158.0).max(160.0);
+        let field = ui.add_sized(
+            [input_width, 38.0],
+            egui::TextEdit::singleline(value)
+                .font(TextStyle::Monospace)
+                .hint_text("Paste checksum here"),
+        );
+        let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let clicked = ui
+            .add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(button).color(Color32::WHITE))
+                    .fill(BLUE)
+                    .min_size(Vec2::new(148.0, 38.0)),
+            )
+            .clicked();
+        (clicked || (enabled && entered), field.changed())
+    })
+    .inner
+}
+
+fn detected_hint(ui: &mut egui::Ui, value: &str) {
+    if value.trim().is_empty() {
+        return;
+    }
+    let text = match detect_expected_algorithm(value) {
+        Some(algorithm) => format!("Looks like {algorithm}"),
+        None => "Not a recognised checksum length".to_owned(),
+    };
+    ui.label(RichText::new(text).small().weak());
+}
+
+fn empty_state(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() / 2.0 - 30.0).max(40.0));
+        ui.label(RichText::new(title).size(17.0).strong());
+        ui.add_space(4.0);
+        ui.label(RichText::new(subtitle).weak());
+    });
+}
+
+fn looks_like_manifest(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|metadata| metadata.len() <= MANIFEST_SNIFF_LIMIT)
+        && read_manifest(path).is_ok_and(|entries| !entries.is_empty())
+}
+
+fn drop_overlay(ctx: &egui::Context, page: Page) {
+    if ctx.input(|input| input.raw.hovered_files.is_empty()) {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("drop_overlay"),
+    ));
+    let rect = ctx.content_rect();
+    painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(150));
+    painter.rect_stroke(
+        rect.shrink(16.0),
+        CornerRadius::same(12),
+        Stroke::new(2.0, BLUE),
+        egui::StrokeKind::Inside,
+    );
+    let message = if page == Page::Verify {
+        "Drop a manifest to check it, or a file to compare"
+    } else {
+        "Drop files or folders to hash them"
+    };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        message,
+        FontId::new(20.0, FontFamily::Proportional),
+        Color32::WHITE,
+    );
+}
+
 fn detail(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.horizontal_wrapped(|ui| {
-        ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new(label).weak()));
+        ui.add_sized(
+            [84.0, 20.0],
+            egui::Label::new(RichText::new(label).small().weak()).halign(Align::Min),
+        );
         ui.label(value);
     });
 }
@@ -2027,6 +2332,25 @@ fn install_font(ctx: &egui::Context) {
         .entry(FontFamily::Monospace)
         .or_default()
         .insert(0, "JetBrains Mono".into());
+    // Use the platform UI font when present; egui's bundled font stays as the fallback.
+    let system_fonts: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+    } else {
+        &[r"C:\Windows\Fonts\segoeui.ttf"]
+    };
+    if let Some(bytes) = system_fonts.iter().find_map(|path| fs::read(path).ok()) {
+        fonts
+            .font_data
+            .insert("System UI".into(), FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "System UI".into());
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -2038,10 +2362,12 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     };
     visuals.selection.bg_fill = BLUE;
     visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
-    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.open.corner_radius = CornerRadius::same(6);
+    visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.panel_fill = if dark {
         Color32::from_rgb(12, 25, 39)
