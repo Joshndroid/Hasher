@@ -5,9 +5,10 @@ use eframe::egui::{
     Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextStyle, Vec2, Visuals,
 };
 use hasher::{
-    Algorithm, FileInspection, HashResult, VerifyOutcome, build_report, collect_files_recursively,
+    Algorithm, FileInspection, HashResult, ManifestEntry, ManifestFormat, VerifyOutcome,
+    build_report, collect_files_recursively, format_manifest, hash_bytes,
     hash_ewf_media_with_progress, hash_file_with_progress, hash_raw_media_with_progress,
-    inspect_file, is_ewf_path, is_raw_segment_path, read_manifest,
+    inspect_file, is_ewf_path, is_raw_segment_path, read_hash_list, read_manifest,
 };
 use std::{
     fs,
@@ -17,13 +18,6 @@ use std::{
 };
 
 const ICON: &[u8] = include_bytes!("../assets/hasher-icon.png");
-const ALGORITHMS: [Algorithm; 5] = [
-    Algorithm::Md5,
-    Algorithm::Sha1,
-    Algorithm::Sha256,
-    Algorithm::Sha512,
-    Algorithm::Blake3,
-];
 const BLUE: Color32 = Color32::from_rgb(35, 111, 255);
 const CYAN: Color32 = Color32::from_rgb(0, 190, 225);
 const GREEN: Color32 = Color32::from_rgb(27, 198, 125);
@@ -40,6 +34,7 @@ fn default_column_ratios() -> [f32; 5] {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Files,
+    Text,
     Verify,
     History,
 }
@@ -119,6 +114,13 @@ struct App {
     manifest: Option<PathBuf>,
     manifest_results: Vec<ManifestResult>,
     manifest_working: bool,
+    manifest_base: Option<PathBuf>,
+    hash_list: Vec<HashResult>,
+    hash_list_path: Option<PathBuf>,
+    text: String,
+    text_hashes: Vec<HashResult>,
+    text_expected: String,
+    text_verification: Option<bool>,
     history: Vec<HistoryItem>,
     notice: Option<String>,
     logo: Option<egui::TextureHandle>,
@@ -150,6 +152,13 @@ impl App {
             manifest: None,
             manifest_results: Vec::new(),
             manifest_working: false,
+            manifest_base: None,
+            hash_list: Vec::new(),
+            hash_list_path: None,
+            text: String::new(),
+            text_hashes: hash_bytes(b""),
+            text_expected: String::new(),
+            text_verification: None,
             history: Vec::new(),
             notice: None,
             logo: None,
@@ -299,7 +308,7 @@ impl App {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Export hash report")
             .set_file_name("hasher-report.txt")
-            .add_filter("Text report", &["txt"])
+            .add_filter("Text report", &["txt", "log"])
             .save_file()
         else {
             return;
@@ -328,11 +337,15 @@ impl App {
         self.manifest = Some(path.clone());
         let tx = self.tx.clone();
         let repaint = ctx.clone();
+        let base = self.manifest_base.clone().unwrap_or_else(|| {
+            path.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        });
         std::thread::spawn(move || {
             let mut results = Vec::new();
             match read_manifest(&path) {
                 Ok(entries) => {
-                    let base = path.parent().unwrap_or_else(|| Path::new("."));
                     for item in entries {
                         let target = if item.path.is_absolute() {
                             item.path.clone()
@@ -371,6 +384,104 @@ impl App {
         });
     }
 
+    /// Writes a GNU/BSD/SFV manifest like `hasher-cli folder`, with paths relative to its folder.
+    fn export_manifest(&mut self, format: ManifestFormat) {
+        let (default_name, filter, extensions) = match format {
+            ManifestFormat::Gnu => (
+                "SHA256SUMS",
+                "GNU checksum manifest",
+                &["txt", "sha256"][..],
+            ),
+            ManifestFormat::Bsd => (
+                "checksums.bsd",
+                "BSD checksum manifest",
+                &["bsd", "txt"][..],
+            ),
+            ManifestFormat::Sfv => ("checksums.sfv", "SFV manifest", &["sfv"][..]),
+        };
+        let Some(output) = rfd::FileDialog::new()
+            .set_title("Export checksum manifest")
+            .set_file_name(default_name)
+            .add_filter(filter, extensions)
+            .save_file()
+        else {
+            return;
+        };
+        let algorithm = if format == ManifestFormat::Sfv {
+            Algorithm::Crc32
+        } else {
+            self.algorithm
+        };
+        let root = output.parent().unwrap_or_else(|| Path::new("."));
+        let mut skipped = 0;
+        let mut entries = Vec::new();
+        for entry in &self.files {
+            // EWF/raw-set hashes cover the logical media, which a manifest check can't reproduce.
+            let logical = is_ewf_path(&entry.path) || is_raw_segment_path(&entry.path);
+            let hash = entry.hashes.iter().find(|hash| hash.algorithm == algorithm);
+            match hash {
+                Some(hash) if !logical && entry.path != output => entries.push(ManifestEntry {
+                    path: entry
+                        .path
+                        .strip_prefix(root)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| entry.path.clone()),
+                    hash: hash.clone(),
+                }),
+                _ => skipped += 1,
+            }
+        }
+        if entries.is_empty() {
+            self.notice = Some("No completed files to put in a manifest".into());
+            return;
+        }
+        let written = format_manifest(&entries, format)
+            .and_then(|text| fs::write(&output, text).map_err(Into::into));
+        self.notice = Some(match written {
+            Ok(()) if skipped > 0 => format!(
+                "Manifest saved to {} ({skipped} unfinished or forensic-image item(s) left out)",
+                output.display()
+            ),
+            Ok(()) => format!("Manifest saved to {}", output.display()),
+            Err(error) => format!("Could not save manifest: {error:#}"),
+        });
+    }
+
+    fn load_hash_list(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Read hashes from a text or log file")
+            .add_filter("Text or log", &["txt", "log"])
+            .pick_file()
+        else {
+            return;
+        };
+        match read_hash_list(&path) {
+            Ok(found) => {
+                if found.is_empty() {
+                    self.notice = Some(format!("No hashes found in {}", file_name(&path)));
+                }
+                self.hash_list = found;
+                self.hash_list_path = Some(path);
+            }
+            Err(error) => self.notice = Some(format!("Could not read hashes: {error:#}")),
+        }
+    }
+
+    /// Runs `build_report`, records the outcome in history, and returns Some(matched).
+    fn compare(&mut self, expected: &str, hashes: &[HashResult], label: String) -> Option<bool> {
+        let report = build_report(expected, hashes);
+        let matched = match report.outcome {
+            VerifyOutcome::Match => Some(true),
+            VerifyOutcome::Mismatch => Some(false),
+            VerifyOutcome::Invalid => None,
+        };
+        match matched {
+            Some(matched) => self.history.push(HistoryItem::Verification(label, matched)),
+            None => self.notice = Some(report.note),
+        }
+        matched
+    }
+
     fn sidebar(&mut self, root: &mut egui::Ui, ctx: &egui::Context) {
         egui::Panel::left("navigation")
             .resizable(false)
@@ -379,6 +490,7 @@ impl App {
             .show(root, |ui| {
                 ui.add_space(2.0);
                 nav(ui, &mut self.page, Page::Files, "Hash files");
+                nav(ui, &mut self.page, Page::Text, "Hash text");
                 nav(ui, &mut self.page, Page::Verify, "Verify");
                 nav(ui, &mut self.page, Page::History, "History");
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -509,55 +621,91 @@ impl App {
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(4.0);
-                detail(ui, "Path", &path.display().to_string());
-                detail(ui, "Modified", &modified);
-                if let Some(info) = inspection.as_ref() {
-                    detail(ui, "Type", &info.kind.to_string());
-                }
-                detail(ui, "Access", access);
-                detail(ui, "Size", &format_bytes(size));
-                detail(ui, "Algorithm", &algorithm.to_string());
-                if let Some(info) = inspection.as_ref() {
-                    detail(ui, "Segments", &info.segment_count.to_string());
-                    if !info.note.is_empty() {
-                        ui.label(RichText::new(&info.note).small().weak());
-                    }
-                }
-                if !hashes.is_empty() {
-                    ui.add_space(8.0);
-                    egui::CollapsingHeader::new("All computed hashes")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                                for result in hashes {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(result.algorithm.to_string())
-                                                .small()
-                                                .strong(),
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if ui.small_button("Copy").clicked() {
-                                                    Self::copy(ctx, result.value.clone());
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.label(
-                                        RichText::new(result.value).monospace().small().weak(),
-                                    );
-                                    ui.add_space(5.0);
+                ScrollArea::vertical()
+                    .id_salt("inspector_details")
+                    .show(ui, |ui| {
+                        detail(ui, "Path", &path.display().to_string());
+                        detail(ui, "Modified", &modified);
+                        if let Some(info) = inspection.as_ref() {
+                            detail(ui, "Type", &info.kind.to_string());
+                        }
+                        detail(ui, "Access", access);
+                        detail(ui, "Size", &format_bytes(size));
+                        detail(ui, "Algorithm", &algorithm.to_string());
+                        if let Some(info) = inspection.as_ref() {
+                            detail(ui, "Segments", &info.segment_count.to_string());
+                            if !info.note.is_empty() {
+                                ui.label(RichText::new(&info.note).small().weak());
+                            }
+                            digest_list(
+                                ui,
+                                "Embedded acquisition digests",
+                                &info.embedded_hashes,
+                                &hashes,
+                            );
+                            digest_list(
+                                ui,
+                                "Sidecar hashes (.txt/.log)",
+                                &info.sidecar_hashes,
+                                &hashes,
+                            );
+                            if let Some(ewf) = &info.ewf {
+                                ui.add_space(6.0);
+                                detail(ui, "Media size", &format_bytes(ewf.media_size));
+                                detail(ui, "Chunk size", &format_bytes(ewf.chunk_size));
+                                detail(ui, "Chunks", &ewf.chunk_count.to_string());
+                                detail(
+                                    ui,
+                                    "Read errors",
+                                    &format!(
+                                        "{} acquisition error range(s)",
+                                        ewf.acquisition_errors.len()
+                                    ),
+                                );
+                                for (name, value) in &ewf.metadata {
+                                    detail(ui, name, value);
                                 }
-                            });
-                        });
-                }
+                            }
+                        }
+                        if !hashes.is_empty() {
+                            ui.add_space(8.0);
+                            egui::CollapsingHeader::new("All computed hashes")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                                        for result in hashes {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(result.algorithm.to_string())
+                                                        .small()
+                                                        .strong(),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui.small_button("Copy").clicked() {
+                                                            Self::copy(ctx, result.value.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.label(
+                                                RichText::new(result.value)
+                                                    .monospace()
+                                                    .small()
+                                                    .weak(),
+                                            );
+                                            ui.add_space(5.0);
+                                        }
+                                    });
+                                });
+                        }
+                    });
             });
     }
 
     fn files_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let compact = ui.available_width() < 790.0;
+        let compact = ui.available_width() < 1000.0;
         ui.horizontal(|ui| {
             if ui
                 .add(
@@ -578,12 +726,28 @@ impl App {
             if ui.button("Remove").clicked() {
                 self.remove_selected();
             }
+            ui.menu_button("Export manifest", |ui| {
+                let algorithm = self.algorithm;
+                for (label, format) in [
+                    (
+                        format!("GNU / SHA256SUMS ({algorithm})…"),
+                        ManifestFormat::Gnu,
+                    ),
+                    (format!("BSD ({algorithm})…"), ManifestFormat::Bsd),
+                    ("SFV (CRC32)…".to_owned(), ManifestFormat::Sfv),
+                ] {
+                    if ui.button(label).clicked() {
+                        ui.close();
+                        self.export_manifest(format);
+                    }
+                }
+            });
             if !compact {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Rehash selected").clicked() {
                         self.rehash_selected(ctx);
                     }
-                    for algorithm in ALGORITHMS.into_iter().rev() {
+                    for algorithm in Algorithm::ALL.into_iter().rev() {
                         if ui
                             .selectable_label(self.algorithm == algorithm, algorithm.to_string())
                             .clicked()
@@ -598,7 +762,7 @@ impl App {
         if compact {
             ui.horizontal(|ui| {
                 ui.label("Algorithm");
-                for algorithm in ALGORITHMS {
+                for algorithm in Algorithm::ALL {
                     if ui
                         .selectable_label(self.algorithm == algorithm, algorithm.to_string())
                         .clicked()
@@ -768,7 +932,7 @@ impl App {
                             ui.label(RichText::new("Expected checksum").strong());
                             ui.label(
                                 RichText::new(
-                                    "Paste an MD5, SHA-1, SHA-256, SHA-512, or BLAKE3 value.",
+                                    "Paste an ADLER32, CRC32, MD5, SHA-1, SHA-256, SHA-512, or BLAKE3 value.",
                                 )
                                 .small()
                                 .weak(),
@@ -797,31 +961,80 @@ impl App {
                                     .clicked()
                                 })
                                 .inner;
-                            if verify_clicked {
-                                self.verification = None;
-                                if let Some((name, _, _, _, hashes)) = &selected {
-                                    let report = build_report(&self.checksum, hashes);
-                                    self.verification = match report.outcome {
-                                        VerifyOutcome::Match => Some(true),
-                                        VerifyOutcome::Mismatch => Some(false),
-                                        VerifyOutcome::Invalid => None,
-                                    };
-                                    if let Some(matched) = self.verification {
-                                        self.history.push(HistoryItem::Verification(
-                                            format!("Checksum: {name}"),
-                                            matched,
-                                        ));
-                                    } else {
-                                        self.notice = Some(report.note);
-                                    }
-                                }
+                            if verify_clicked && let Some((name, _, _, _, hashes)) = &selected {
+                                let expected = self.checksum.clone();
+                                self.verification =
+                                    self.compare(&expected, hashes, format!("Checksum: {name}"));
                             }
-                            ui.add_space(10.0);
+                            if ui
+                                .small_button("Read hashes from .txt/.log…")
+                                .clicked()
+                            {
+                                self.load_hash_list();
+                            }
+                            ui.add_space(6.0);
                             verification_banner(ui, self.verification, can_verify, self.dark);
                         },
                     );
                 });
             });
+
+        if let Some(path) = self.hash_list_path.clone() {
+            ui.add_space(14.0);
+            Frame::new()
+                .fill(card_fill(self.dark))
+                .stroke(border(self.dark))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("HASHES FOUND IN").small().weak().strong());
+                        ui.label(RichText::new(file_name(&path)).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Close").clicked() {
+                                self.hash_list.clear();
+                                self.hash_list_path = None;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    if self.hash_list.is_empty() {
+                        ui.label(RichText::new("No supported hash values were found.").weak());
+                    }
+                    ScrollArea::vertical()
+                        .id_salt("hash_list")
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for result in &self.hash_list {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Use").clicked() {
+                                        self.checksum = result.value.clone();
+                                        self.verification = None;
+                                    }
+                                    if ui.small_button("Copy").clicked() {
+                                        Self::copy(ctx, result.value.clone());
+                                    }
+                                    ui.add_sized(
+                                        [72.0, 18.0],
+                                        egui::Label::new(
+                                            RichText::new(result.algorithm.to_string())
+                                                .small()
+                                                .strong(),
+                                        ),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&result.value).monospace().small(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&result.value);
+                                });
+                            }
+                        });
+                });
+        }
 
         ui.add_space(14.0);
         Frame::new()
@@ -863,8 +1076,33 @@ impl App {
                         {
                             self.open_manifest(path, ctx);
                         }
+                        if self.manifest_base.is_some() && ui.button("Reset base").clicked() {
+                            self.manifest_base = None;
+                        }
+                        if ui
+                            .button("Base folder…")
+                            .on_hover_text(
+                                "Resolve relative manifest entries from this folder instead of the manifest's folder",
+                            )
+                            .clicked()
+                            && let Some(folder) = rfd::FileDialog::new()
+                                .set_title("Base folder for relative entries")
+                                .pick_folder()
+                        {
+                            self.manifest_base = Some(folder);
+                        }
                     });
                 });
+                if let Some(base) = &self.manifest_base {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Base folder").small().weak());
+                        ui.add(
+                            egui::Label::new(RichText::new(base.display().to_string()).small())
+                                .truncate(),
+                        )
+                        .on_hover_text(base.display().to_string());
+                    });
+                }
                 ui.add_space(10.0);
                 ui.separator();
 
@@ -948,6 +1186,93 @@ impl App {
                         });
                     });
                 }
+            });
+    }
+
+    fn text_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.set_min_width(ui.available_width());
+        ui.heading("Hash text");
+        ui.label(
+            RichText::new(
+                "Hashes the exact UTF-8 text. Nothing is trimmed and no newline is added.",
+            )
+            .weak(),
+        );
+        ui.add_space(14.0);
+        Frame::new()
+            .fill(card_fill(self.dark))
+            .stroke(border(self.dark))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let edited = ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.text)
+                            .font(TextStyle::Monospace)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Type or paste text"),
+                    )
+                    .changed();
+                if edited {
+                    self.text_hashes = hash_bytes(self.text.as_bytes());
+                    self.text_verification = None;
+                }
+                ui.add_space(10.0);
+                for result in &self.text_hashes {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Copy").clicked() {
+                            Self::copy(ctx, result.value.clone());
+                        }
+                        ui.add_sized(
+                            [72.0, 18.0],
+                            egui::Label::new(
+                                RichText::new(result.algorithm.to_string()).small().strong(),
+                            ),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(&result.value).monospace().small())
+                                .truncate(),
+                        )
+                        .on_hover_text(&result.value);
+                    });
+                }
+            });
+        ui.add_space(14.0);
+        Frame::new()
+            .fill(card_fill(self.dark))
+            .stroke(border(self.dark))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Expected checksum").strong());
+                ui.add_space(6.0);
+                let clicked = ui
+                    .horizontal(|ui| {
+                        let input_width = (ui.available_width() - 158.0).max(160.0);
+                        ui.add_sized(
+                            [input_width, 38.0],
+                            egui::TextEdit::singleline(&mut self.text_expected)
+                                .font(TextStyle::Monospace)
+                                .hint_text("Paste checksum here"),
+                        );
+                        ui.add(
+                            egui::Button::new(RichText::new("Verify text").color(Color32::WHITE))
+                                .fill(BLUE)
+                                .min_size(Vec2::new(148.0, 38.0)),
+                        )
+                        .clicked()
+                    })
+                    .inner;
+                if clicked {
+                    let expected = self.text_expected.clone();
+                    let hashes = self.text_hashes.clone();
+                    self.text_verification = self.compare(&expected, &hashes, "Text".into());
+                }
+                ui.add_space(10.0);
+                verification_banner(ui, self.text_verification, true, self.dark);
             });
     }
 
@@ -1041,6 +1366,7 @@ impl eframe::App for App {
             )
             .show(root, |ui| match self.page {
                 Page::Files => self.files_page(ui, &ctx),
+                Page::Text => self.text_page(ui, &ctx),
                 Page::Verify => self.verify_page(ui, &ctx),
                 Page::History => self.history_page(ui, &ctx),
             });
@@ -1112,6 +1438,18 @@ fn nav(ui: &mut egui::Ui, page: &mut Page, target: Page, label: &str) {
         Page::Files => {
             let icon = egui::Rect::from_center_size(icon_center, Vec2::new(11.0, 15.0));
             ui.painter().rect_filled(icon, CornerRadius::same(2), color);
+        }
+        Page::Text => {
+            let stroke = Stroke::new(1.5, color);
+            for (dy, width) in [(-5.0, 12.0), (0.0, 12.0), (5.0, 7.0)] {
+                ui.painter().line_segment(
+                    [
+                        icon_center + egui::vec2(-6.0, dy),
+                        icon_center + egui::vec2(width - 6.0, dy),
+                    ],
+                    stroke,
+                );
+            }
         }
         Page::Verify => {
             ui.painter()
@@ -1612,6 +1950,27 @@ fn manifest_row(ui: &mut egui::Ui, result: &ManifestResult) {
                 }
             });
         });
+}
+
+/// Lists reference digests with their match state against the computed hashes.
+fn digest_list(ui: &mut egui::Ui, title: &str, digests: &[HashResult], computed: &[HashResult]) {
+    if digests.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).small().strong());
+    for digest in digests {
+        let (status, color) = match computed.iter().find(|c| c.algorithm == digest.algorithm) {
+            Some(c) if c.value.eq_ignore_ascii_case(&digest.value) => ("Match", GREEN),
+            Some(_) => ("Mismatch", RED),
+            None => ("Not computed", ui.visuals().weak_text_color()),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(digest.algorithm.to_string()).small());
+            ui.label(RichText::new(status).small().strong().color(color));
+        });
+        ui.label(RichText::new(&digest.value).monospace().small().weak());
+    }
 }
 
 fn detail(ui: &mut egui::Ui, label: &str, value: &str) {
